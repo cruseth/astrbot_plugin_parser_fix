@@ -44,9 +44,10 @@ class BilibiliParser(BaseParser):
         self.video_quality = getattr(
             VideoQuality, str(self.mycfg.video_quality).upper(), VideoQuality._720P
         )
+        codec_names = self.mycfg.video_codec_list or [self.mycfg.video_codecs or "AVC"]
         self.video_codecs = [
             getattr(VideoCodecs, str(c).upper(), VideoCodecs.AVC)
-            for c in (self.mycfg.video_codec_list or ["AVC"])
+            for c in codec_names
         ]
         self.login = BilibiliLogin(config)
 
@@ -182,14 +183,14 @@ class BilibiliParser(BaseParser):
                     v_url,
                     a_url,
                     output_path=output_path,
-                    headers=self.headers,
+                    headers=self._download_headers(),
                     proxy=self.proxy,
                 )
             else:
                 return await self.downloader.streamd(
                     v_url,
                     file_name=output_path.name,
-                    headers=self.headers,
+                    headers=self._download_headers(),
                     proxy=self.proxy,
                 )
 
@@ -387,6 +388,79 @@ class BilibiliParser(BaseParser):
         else:
             raise ParseException("avid 和 bvid 至少指定一项")
 
+    def _download_headers(self) -> dict[str, str]:
+        headers = self.headers.copy()
+        if self.login._credential:
+            cookie = "; ".join(
+                f"{key}={value}"
+                for key, value in self.login._credential.get_cookies().items()
+            )
+            if cookie:
+                headers["Cookie"] = cookie
+        return headers
+
+    @staticmethod
+    def _normalize_download_codecs(download_url_data: dict) -> None:
+        for video_data in download_url_data.get("dash", {}).get("video", []):
+            codecs = video_data.get("codecs", "")
+            if isinstance(codecs, str) and codecs.startswith("hvc1"):
+                video_data["codecs"] = f"hev,{codecs}"
+
+    def _video_quality_rank(self, stream: object) -> int:
+        quality = getattr(stream, "video_quality", None)
+        value = getattr(quality, "value", None)
+        return value if isinstance(value, int) else -1
+
+    def _video_codec_rank(self, stream: object) -> int:
+        codec = getattr(stream, "video_codecs", None)
+        if codec is None:
+            return len(self.video_codecs)
+        try:
+            return self.video_codecs.index(codec)
+        except ValueError:
+            return len(self.video_codecs)
+
+    @staticmethod
+    def _has_empty_video_codec(streams: list[object]) -> bool:
+        return any(
+            type(stream).__name__ == "VideoStreamDownloadURL"
+            and getattr(stream, "video_codecs", None) is None
+            for stream in streams
+        )
+
+    def _pick_fallback_streams(self, streams: list[object]) -> tuple[object, object | None]:
+        video_streams = [
+            stream
+            for stream in streams
+            if type(stream).__name__ == "VideoStreamDownloadURL"
+            and getattr(stream, "url", None)
+        ]
+        if video_streams:
+            video_streams.sort(
+                key=lambda stream: (
+                    self._video_quality_rank(stream),
+                    -self._video_codec_rank(stream),
+                ),
+                reverse=True,
+            )
+            audio_streams = [
+                stream
+                for stream in streams
+                if type(stream).__name__ == "AudioStreamDownloadURL"
+                and getattr(stream, "url", None)
+            ]
+            return video_streams[0], audio_streams[0] if audio_streams else None
+
+        single_streams = [
+            stream
+            for stream in streams
+            if type(stream).__name__ in ("FLVStreamDownloadURL", "MP4StreamDownloadURL")
+            and getattr(stream, "url", None)
+        ]
+        if single_streams:
+            return single_streams[0], None
+        raise DownloadException("未找到可下载的视频流")
+
     async def extract_download_urls(
         self,
         video: Video | None = None,
@@ -414,21 +488,37 @@ class BilibiliParser(BaseParser):
 
         # 获取下载数据
         download_url_data = await video.get_download_url(page_index=page_index)
+        self._normalize_download_codecs(download_url_data)
         detecter = VideoDownloadURLDataDetecter(download_url_data)
-        streams = detecter.detect_best_streams(
+        raw_streams = detecter.detect(
             video_max_quality=self.video_quality,
             codecs=self.video_codecs,
             no_dolby_video=True,
             no_hdr=True,
         )
-        video_stream = streams[0]
-        if not isinstance(video_stream, VideoStreamDownloadURL):
+
+        if self._has_empty_video_codec(raw_streams):
+            logger.warning(
+                "B站返回的候选视频流中存在空 video_codecs，改用插件侧容错选择"
+            )
+            video_stream, audio_stream = self._pick_fallback_streams(raw_streams)
+        else:
+            streams = detecter.detect_best_streams(
+                video_max_quality=self.video_quality,
+                codecs=self.video_codecs,
+                no_dolby_video=True,
+                no_hdr=True,
+            )
+            video_stream = streams[0]
+            audio_stream = streams[1] if len(streams) > 1 else None
+
+        if not getattr(video_stream, "url", None):
             raise DownloadException("未找到可下载的视频流")
+        video_quality = getattr(getattr(video_stream, "video_quality", None), "name", None)
         logger.debug(
-            f"视频流质量: {video_stream.video_quality.name}, 编码: {video_stream.video_codecs}"
+            f"视频流质量: {video_quality}, 编码: {getattr(video_stream, 'video_codecs', None)}"
         )
 
-        audio_stream = streams[1]
         if not isinstance(audio_stream, AudioStreamDownloadURL):
             return video_stream.url, None
         logger.debug(f"音频流质量: {audio_stream.audio_quality.name}")
