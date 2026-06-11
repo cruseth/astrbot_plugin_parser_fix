@@ -61,21 +61,6 @@ class MessageSender:
             return f"file:////{path.as_posix().lstrip('/')}"
         return path.as_uri()
 
-    def _image_from_path(self, path: Path) -> Image:
-        if hasattr(Image, "fromFileSystem"):
-            return Image.fromFileSystem(str(path))
-        return Image(self._to_file_uri(path))
-
-    def _video_from_path(self, path: Path) -> Video:
-        if hasattr(Video, "fromFileSystem"):
-            return Video.fromFileSystem(str(path))
-        return Video(self._to_file_uri(path))
-
-    def _record_from_path(self, path: Path) -> Record:
-        if hasattr(Record, "fromFileSystem"):
-            return Record.fromFileSystem(str(path))
-        return Record(self._to_file_uri(path))
-
     @staticmethod
     def _iter_contents(result: ParseResult):
         return chain(result.contents, result.repost.contents if result.repost else ())
@@ -107,8 +92,9 @@ class MessageSender:
                 case _:
                     light.append(cont)
 
-        # 仅在“单一重媒体且无其他内容”时，才允许渲染卡片
-        is_single_heavy = len(heavy) == 1 and not light
+        # 文本不阻止单重媒体卡片，用于同时发送“文案 + 卡片 + 媒体”。
+        non_text_light = [cont for cont in light if not isinstance(cont, TextContent)]
+        is_single_heavy = len(heavy) == 1 and not non_text_light
         render_card = is_single_heavy and self.cfg.single_heavy_render_card
         if render_card_override is not None:
             render_card = render_card_override
@@ -147,7 +133,7 @@ class MessageSender:
             return
 
         if image_path := await self.renderer.render_card(result):
-            await event.send(event.chain_result([self._image_from_path(image_path)]))
+            await event.send(event.chain_result([Image(self._to_file_uri(image_path))]))
 
     async def _build_segments(
         self,
@@ -166,7 +152,7 @@ class MessageSender:
         # 合并转发时，卡片以内联形式作为一个消息段参与合并
         if plan["render_card"] and plan["force_merge"]:
             if image_path := await self.renderer.render_card(result):
-                segs.append(self._image_from_path(image_path))
+                segs.append(Image(self._to_file_uri(image_path)))
 
         # 轻媒体处理
         for cont in plan["light"]:
@@ -186,10 +172,10 @@ class MessageSender:
 
             match cont:
                 case ImageContent():
-                    segs.append(self._image_from_path(path))
+                    segs.append(Image(self._to_file_uri(path)))
                 case GraphicsContent() as g:
                     # OneBot/aiocqhttp 本地文件参数要求 file:// URI，而非裸本地路径。
-                    segs.append(self._image_from_path(path))
+                    segs.append(Image(self._to_file_uri(path)))
                     # GraphicsContent 允许携带补充文本
                     if g.text:
                         segs.append(Plain(g.text))
@@ -210,12 +196,12 @@ class MessageSender:
 
             match cont:
                 case VideoContent() | DynamicContent():
-                    segs.append(self._video_from_path(path))
+                    segs.append(Video(self._to_file_uri(path)))
                 case AudioContent():
                     segs.append(
                         File(name=path.name, file=self._to_file_uri(path))
                         if self.cfg.audio_to_file
-                        else self._record_from_path(path)
+                        else Record(self._to_file_uri(path))
                     )
                 case FileContent():
                     segs.append(File(name=path.name, file=self._to_file_uri(path)))
