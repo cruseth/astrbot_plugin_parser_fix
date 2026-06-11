@@ -98,6 +98,16 @@ class MessageSender:
         render_card = is_single_heavy and self.cfg.single_heavy_render_card
         if render_card_override is not None:
             render_card = render_card_override
+        if render_card:
+            light = [
+                cont
+                for cont in light
+                if not (
+                    isinstance(cont, TextContent)
+                    and result.text
+                    and cont.text == result.text
+                )
+            ]
         # 实际消息段数量（卡片也算一个段）
         seg_count = len(light) + len(heavy) + (1 if render_card else 0)
 
